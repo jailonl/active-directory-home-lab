@@ -146,9 +146,23 @@ The plan is to install Wazuh on the Ubuntu server, put agents on DC01 and CLIENT
 | Port scan | Nmap | In progress |
 | Password brute force | Hydra | In progress |
 
-## Problems I ran into (in progress)
+## Problems I ran into
 
-<!-- TODO: what broke and how you fixed it. Be specific. -->
+**Installed the wrong edition of Server 2022.** The first time through I picked the default option in the installer, which is Server Core (no desktop). I only noticed when it booted to a command prompt instead of Server Manager. I wiped it and reinstalled with the Desktop Experience option.
+
+**DC01 hung at a black screen on boot.** With EFI firmware turned on, the VM never got past a black screen. The VirtualBox log showed it stuck in firmware with a 0x0 display. The cause was Hyper-V running on my host. VirtualBox was running on top of it instead of using VT-x directly, and EFI didn't handle that well. Switching the VM to BIOS firmware got the installer to boot.
+
+**DC01 kept freezing.** Even after it booted, the DC was slow and froze a few times. The VBox log showed timer catch-up lag and disk controller resets, the same Hyper-V problem. I turned off Memory Integrity (Core Isolation) and Hyper-V on the host, rebooted, and confirmed in the log that VirtualBox was now using VT-x with nested paging. After that everything ran normally, and CLIENT01 could use EFI, TPM, and Secure Boot like a real Windows 11 machine needs.
+
+**The user creation script broke on the CSV.** I pasted the CSV into Notepad on the DC, and the commas got turned into tabs along the way, so `Import-Csv` read every line as one column. Fixing the delimiters and re-running the script worked. Since the script skips existing users, running it again was safe.
+
+**The DC's clock was 2 hours off.** It defaulted to Pacific time. Time matters in a domain because Kerberos rejects logins if the client and DC clocks are more than 5 minutes apart, so I set it to Central before joining any clients.
+
+**First boot after promotion looked stuck.** After promoting DC01, it sat on "Applying computer settings" for about 20 minutes. This is normal on the first boot of a new DC while it sets up AD and DNS, so I just waited it out.
+
+**The help desk account couldn't unlock users.** The Delegation of Control Wizard only gives password reset rights, not unlock. I added the `lockoutTime` permission with `dsacls` (see Help desk delegation above).
+
+**`Unlock-ADAccount` wasn't recognized.** The PowerShell window was opened before RSAT finished installing, so it didn't load the module. Opening a new window fixed it.
 
 ## What I'd add next
 
