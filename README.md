@@ -2,7 +2,7 @@
 
 I built this lab to get hands-on practice with the kind of work done on a help desk and in a SOC. It's a small Windows domain running in VirtualBox with a ticketing system for handling user issues and a SIEM for catching attacks run from a Kali machine.
 
-Status: Parts 1 through 3 are done. Part 4 (help desk tickets) is in progress. I'm updating this as I finish each part.
+Status: Parts 1 through 4 are done. Part 5 (Wazuh) is in progress.
 
 ## What's in the lab
 
@@ -20,9 +20,9 @@ Network: VirtualBox NAT network, 192.168.50.0/24
 
 ## Tools and skills
 
-Windows Server 2022, Windows 11, Active Directory, Group Policy, DNS, DHCP, PowerShell, VirtualBox
+Windows Server 2022, Windows 11, Ubuntu Server, Active Directory, Group Policy, DNS, DHCP, PowerShell, Bash, osTicket, Apache, MariaDB, SSH, VirtualBox
 
-In progress: osTicket, Wazuh, Kali Linux, Nmap, Hydra
+In progress: Wazuh, Kali Linux, Nmap, Hydra
 
 ## 1. Domain controller
 
@@ -45,14 +45,14 @@ I put everything under one top-level OU called `JLab` so it's separate from the 
 
 ```
 JLab
-├── Computers
-├── Groups
-└── Users
-    ├── Finance
-    ├── HR
-    ├── IT
-    ├── Marketing
-    └── Sales
+â”œâ”€â”€ Computers
+â”œâ”€â”€ Groups
+â””â”€â”€ Users
+    â”œâ”€â”€ Finance
+    â”œâ”€â”€ HR
+    â”œâ”€â”€ IT
+    â”œâ”€â”€ Marketing
+    â””â”€â”€ Sales
 ```
 
 Then I wrote a PowerShell script ([scripts/create-users.ps1](scripts/create-users.ps1)) that reads a CSV of employees ([scripts/users.csv](scripts/users.csv)) and for each one:
@@ -103,16 +103,58 @@ After the reboot I logged in as a domain user (`knguyen`). Since the script set 
 
 ![Domain login on CLIENT01](screenshots/domain-login.png)
 
-## 4. Help desk tickets (in progress)
+## 4. Help desk tickets with osTicket
 
-<!-- TODO: one row per ticket -->
-The plan is to set up osTicket on the Ubuntu server, then break things on purpose and work through them as tickets. osTicket isn't set up yet, but the first ticket scenario is underway.
+### Setting up the Ubuntu server
+
+SRV-UBUNTU is Ubuntu Server 24.04 with 4 GB of RAM and 2 CPUs. After the install I gave it a static IP with netplan, pointed DNS at DC01 so it can resolve `jlab.local`, and turned off cloud-init's network config so it wouldn't overwrite my settings on reboot.
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    enp0s3:
+      dhcp4: false
+      addresses: [192.168.50.20/24]
+      routes:
+        - to: default
+          via: 192.168.50.1
+      nameservers:
+        addresses: [192.168.50.10]
+        search: [jlab.local]
+```
+
+![Static IP on SRV-UBUNTU](screenshots/ubuntu-static-ip.png)
+
+I set up SSH key login so I could manage the server from my PC instead of the VM console.
+
+### Installing osTicket
+
+I wrote a script ([scripts/install-osticket.sh](scripts/install-osticket.sh)) that installs Apache, MariaDB, and PHP, creates a database and user for osTicket, downloads the latest release (v1.18.5), and copies it into the web root. Then I finished the setup in the web installer.
+
+![osTicket installer](screenshots/osticket-install-form.png)
+
+After the install I locked down the config file and deleted the setup folder, which osTicket asks you to do so nobody can rerun the installer:
+
+```bash
+sudo chmod 0644 /var/www/html/include/ost-config.php
+sudo rm -rf /var/www/html/setup
+```
+
+### Tickets
+
+Users submit tickets through the osTicket portal. For each one I fixed the problem in Active Directory, replied to the user explaining what I did, and closed the ticket.
+
+![Submitting a ticket](screenshots/osticket-open-ticket.png)
 
 | # | Issue | Cause | Fix |
 |---|-------|-------|-----|
-| 1 | User locked out | Too many failed logins hit the lockout policy | Unlocked the account as the help desk tech (`mreed`) using delegated rights, no Domain Admin needed |
-| 2 | | | |
-| 3 | | | |
+| 1 | User locked out (amoreau) | Too many failed logins hit the lockout policy | Unlocked the account as the help desk tech (`mreed`) using delegated rights, no Domain Admin needed |
+| 2 | Forgot password (knguyen) | User forgot a recently changed password | Reset to a temporary password and set "change password at next logon" |
+| 3 | Moved departments, wrong access (jfontenot) | Transferred from Sales to Marketing but the account still had Sales group membership | Moved the account to the Marketing OU, updated the department, removed `GRP-Sales`, added `GRP-Marketing` |
+
+![Closed tickets](screenshots/osticket-closed-tickets.png)
+![Ticket reply](screenshots/osticket-ticket-reply.png)
 
 ### Ticket 1: locked out user
 
@@ -135,6 +177,38 @@ Get-ADUser amoreau -Properties LockedOut | Select Name, LockedOut
 ![Account unlocked by help desk](screenshots/unlocked.png)
 
 My first try failed with "Unlock-ADAccount is not recognized" because the terminal was opened before RSAT finished installing. Opening a new terminal fixed it.
+
+### Ticket 2: forgotten password
+
+Kevin forgot his password. I reset it to a temporary one and made him pick a new one at his next sign-in, so I never know his real password:
+
+```powershell
+Set-ADAccountPassword knguyen -Reset -NewPassword (ConvertTo-SecureString 'TempPass2026!' -AsPlainText -Force)
+Set-ADUser knguyen -ChangePasswordAtLogon $true
+```
+
+`pwdLastSet` being 0 is what tells Windows to force the change, so I checked that it took:
+
+![Password reset](screenshots/password-reset.png)
+
+### Ticket 3: department transfer
+
+Jordan moved from Sales to Marketing, but his account was still in the Sales OU and the `GRP-Sales` group, so he had Sales access and none of Marketing's. Before:
+
+![Before the transfer](screenshots/transfer-before.png)
+
+I swapped the groups first so he wouldn't keep Sales access, then updated his department and moved the account to the right OU so the right GPOs apply:
+
+```powershell
+Remove-ADGroupMember GRP-Sales -Members jfontenot -Confirm:$false
+Add-ADGroupMember GRP-Marketing -Members jfontenot
+Set-ADUser jfontenot -Department Marketing
+Get-ADUser jfontenot | Move-ADObject -TargetPath 'OU=Marketing,OU=Users,OU=JLab,DC=jlab,DC=local'
+```
+
+![After the transfer](screenshots/transfer-after.png)
+
+Group changes only show up after the user signs out and back in, since group membership is part of the login token. I put that in the reply to him.
 
 ## 5. Detecting attacks with Wazuh (in progress)
 
@@ -161,6 +235,10 @@ The plan is to install Wazuh on the Ubuntu server, put agents on DC01 and CLIENT
 **First boot after promotion looked stuck.** After promoting DC01, it sat on "Applying computer settings" for about 20 minutes. This is normal on the first boot of a new DC while it sets up AD and DNS, so I just waited it out.
 
 **The help desk account couldn't unlock users.** The Delegation of Control Wizard only gives password reset rights, not unlock. I added the `lockoutTime` permission with `dsacls` (see Help desk delegation above).
+
+**The Ubuntu install failed at the very end.** I used VirtualBox's unattended install, and the last step (installing Guest Additions) errored out with "An error occurred." The OS itself was already installed at that point, so I ejected the install ISO and booted from the disk. It came up fine. A headless server doesn't need Guest Additions anyway since I manage it over SSH.
+
+**The osTicket installer wouldn't submit.** The Helpdesk URL field shows an example URL in gray, which looks filled in but isn't. It's required, so the form refused to submit until I typed in the real URL.
 
 **`Unlock-ADAccount` wasn't recognized.** The PowerShell window was opened before RSAT finished installing, so it didn't load the module. Opening a new window fixed it.
 
